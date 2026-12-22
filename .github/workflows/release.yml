@@ -4,6 +4,7 @@ on:
     branches: [main]
     paths:
       - 'upsonic-bridge/**'
+      - 'tests/**'
       - '.github/workflows/release.yml'
   workflow_dispatch:
 permissions:
@@ -11,11 +12,52 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: ci-root-password
+          MYSQL_DATABASE: upsonic_ci
+          MYSQL_USER: upsonic_ci
+          MYSQL_PASSWORD: ci-password
+        ports:
+          - 3307:3306
+        options: >-
+          --health-cmd="mysqladmin ping --silent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
     steps:
       - uses: actions/checkout@v4
       - name: Validate PHP syntax
         run: |
           find upsonic-bridge -type f -name '*.php' -print0 | xargs -0 -n1 php -l
+      - name: Test scheduling and post inventory on WordPress
+        env:
+          UPSONIC_TEST_DB: upsonic_ci
+        run: |
+          set -euo pipefail
+          WP_ROOT="$RUNNER_TEMP/upsonic-wordpress"
+          mkdir -p "$WP_ROOT"
+          curl --fail --silent --show-error --location --retry 3 https://wordpress.org/wordpress-6.8.3.tar.gz | tar -xz --strip-components=1 -C "$WP_ROOT"
+          cat > "$WP_ROOT/wp-config.php" <<'PHP'
+          <?php
+          define('DB_NAME', 'upsonic_ci');
+          define('DB_USER', 'upsonic_ci');
+          define('DB_PASSWORD', 'ci-password');
+          define('DB_HOST', '127.0.0.1:3307');
+          define('DB_CHARSET', 'utf8mb4');
+          define('DB_COLLATE', '');
+          define('WP_HOME', 'http://example.test');
+          define('WP_SITEURL', 'http://example.test');
+          define('DISABLE_WP_CRON', true);
+          define('WP_DEBUG', false);
+          $table_prefix = 'wp_';
+          if (!defined('ABSPATH')) define('ABSPATH', __DIR__ . '/');
+          require_once ABSPATH . 'wp-settings.php';
+          PHP
+          php tests/bridge-api.php "$WP_ROOT" install
+          php tests/bridge-api.php "$WP_ROOT"
       - name: Validate plugin metadata and files
         id: version
         shell: bash
@@ -25,7 +67,7 @@ jobs:
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           grep -Fq "define('BOOSTSN_BRIDGE_VERSION', '$VERSION')" upsonic-bridge/upsonic-bridge.php
           grep -Fq 'Update URI: https://github.com/robsasuke/upsonic-bridge' upsonic-bridge/upsonic-bridge.php
-          for f in updater.php reliability.php update-admin.php uninstall.php; do test -s "upsonic-bridge/$f"; done
+          for f in updater.php reliability.php update-admin.php uninstall.php scheduling.php post-list.php; do test -s "upsonic-bridge/$f"; done
           echo "value=$VERSION" >> "$GITHUB_OUTPUT"
       - name: Reject existing release tag
         env:
@@ -52,4 +94,4 @@ jobs:
         run: |
           TAG="v${{ steps.version.outputs.value }}"
           FILE="Upsonic-Bridge-$TAG.zip"
-          gh release create "$TAG" "$FILE" "$FILE.sha256" --target "$GITHUB_SHA" --title "Upsonic Bridge $TAG" --notes "Versión $TAG de Upsonic Bridge. Actualizaciones nativas, diagnóstico y verificaciones automáticas."
+          gh release create "$TAG" "$FILE" "$FILE.sha256" --target "$GITHUB_SHA" --title "Upsonic Bridge $TAG" --notes "Versión $TAG de Upsonic Bridge. Programación nativa de episodios, fechas local/UTC y listado completo de posts asociados a PowerPress. Conserva el actualizador de GitHub."

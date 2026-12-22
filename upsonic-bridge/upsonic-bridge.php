@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Upsonic Bridge
  * Description: Conector seguro de Upsonic con WordPress y PowerPress. Descubre podcasts y administra episodios, estados y papelera.
- * Version: 0.9.1
+ * Version: 0.10.0
  * Update URI: https://github.com/robsasuke/upsonic-bridge
  * Author: Robert Sasuke
  */
@@ -10,10 +10,12 @@
 if (!defined('ABSPATH')) exit;
 
 define('BOOSTSN_BRIDGE_OPTION', 'boostsn_bridge_token');
-define('BOOSTSN_BRIDGE_VERSION', '0.9.1');
+define('BOOSTSN_BRIDGE_VERSION', '0.10.0');
 require_once __DIR__ . '/updater.php';
 require_once __DIR__ . '/update-admin.php';
 require_once __DIR__ . '/reliability.php';
+require_once __DIR__ . '/scheduling.php';
+require_once __DIR__ . '/post-list.php';
 
 function boostsn_bridge_make_token() {
     $token = get_option(BOOSTSN_BRIDGE_OPTION);
@@ -129,6 +131,7 @@ add_action('rest_api_init', function () {
     register_rest_route('upsonic/v1', '/powerpress', array('methods' => 'POST', 'callback' => 'boostsn_bridge_powerpress', 'permission_callback' => 'boostsn_bridge_permission'));
     foreach (array('boostsn/v1', 'upsonic/v1') as $ns) {
         register_rest_route($ns, '/podcasts', array('methods' => 'GET', 'callback' => 'upsonic_bridge_podcasts', 'permission_callback' => 'boostsn_bridge_permission'));
+        register_rest_route($ns, '/posts', array('methods' => 'GET', 'callback' => 'upsonic_bridge_posts', 'permission_callback' => 'boostsn_bridge_permission'));
         register_rest_route($ns, '/episodes', array('methods' => 'GET', 'callback' => 'upsonic_bridge_episodes', 'permission_callback' => 'boostsn_bridge_permission'));
         register_rest_route($ns, '/episodes/(?P<post_id>\d+)', array('methods' => 'GET', 'callback' => 'upsonic_bridge_get_episode', 'permission_callback' => 'boostsn_bridge_permission'));
         register_rest_route($ns, '/episodes/(?P<post_id>\d+)', array('methods' => 'PATCH, PUT', 'callback' => 'upsonic_bridge_update_episode', 'permission_callback' => 'boostsn_bridge_permission'));
@@ -387,7 +390,12 @@ function boostsn_bridge_assign_term($post_id, $post_type, $term_id) {
 }
 
 function boostsn_bridge_create_draft(WP_REST_Request $request) {
-    $validation = upsonic_bridge_check_payload($request);
+    $post_status = sanitize_key((string) $request->get_param('post_status'));
+    if (!in_array($post_status, array('publish', 'future'), true)) $post_status = 'draft';
+    $schedule = upsonic_bridge_prepare_dates($request->get_params(), $post_status);
+    if (is_wp_error($schedule)) return $schedule;
+    $post_status = $schedule['status'];
+    $validation = upsonic_bridge_check_payload($request, 0, $post_status);
     if (is_wp_error($validation)) return $validation;
     $duplicate = upsonic_bridge_find_duplicate($request);
     if ($duplicate) return new WP_Error('upsonic_duplicate_episode', 'Ya existe un episodio con esta producción o URL de audio.', array('status'=>409,'post_id'=>$duplicate));
@@ -407,25 +415,29 @@ function boostsn_bridge_create_draft(WP_REST_Request $request) {
     $image_base64 = (string) $request->get_param('image_base64');
     $image_mime = sanitize_text_field((string) $request->get_param('image_mime'));
     $image_filename = sanitize_file_name((string) $request->get_param('image_filename'));
-    $post_status = sanitize_key((string) $request->get_param('post_status'));
-    if ($post_status !== 'publish') $post_status = 'draft';
 
     if ($post_title === '') return new WP_Error('boostsn_missing_title', 'Falta el título del post.', array('status' => 400));
     if ($episode_title === '') $episode_title = $post_title;
     if ($feed_slug === '') $feed_slug = 'podcast';
     if (!$media_url) return new WP_Error('boostsn_missing_media', 'Falta la URL del MP3.', array('status' => 400));
+    if ($post_status === 'future') {
+        $target = upsonic_bridge_target($post_type, $feed_slug);
+        if (is_wp_error($target)) return $target;
+    }
     if (!post_type_exists($post_type)) {
         return new WP_Error('boostsn_invalid_post_type', 'El CPT ' . $post_type . ' no existe en WordPress.', array('status' => 400));
     }
 
     $postarr = array(
         'post_type' => $post_type,
-        'post_status' => $post_status,
+        'post_status' => $post_status === 'future' ? 'draft' : $post_status,
         'post_title' => $post_title,
         'post_excerpt' => $excerpt,
         'post_content' => $content,
     );
 
+    // Create scheduled episodes as drafts until the media, terms and artwork are saved.
+    if ($post_status !== 'future') $postarr = array_merge($postarr, $schedule['fields']);
     $post_id = wp_insert_post(wp_slash($postarr), true);
     if (is_wp_error($post_id)) return $post_id;
     $production_id = sanitize_text_field((string)$request->get_param('production_id'));
@@ -467,12 +479,26 @@ function boostsn_bridge_create_draft(WP_REST_Request $request) {
         return $pp;
     }
 
+    if ($post_status === 'future') {
+        $valid = upsonic_bridge_assert_future($schedule['fields']['post_date_gmt']);
+        if (!is_wp_error($valid)) {
+            $valid = wp_update_post(wp_slash(array_merge(array('ID' => $post_id, 'post_status' => 'future'), $schedule['fields'])), true);
+        }
+        if (is_wp_error($valid)) {
+            if ($attachment_id) wp_delete_attachment($attachment_id, true);
+            wp_delete_post($post_id, true);
+            return $valid;
+        }
+    }
+    $saved_post = get_post($post_id);
     return rest_ensure_response(array(
         'ok' => true,
         'version' => BOOSTSN_BRIDGE_VERSION,
         'post_id' => $post_id,
         'post_type' => $post_type,
-        'post_status' => $post_status,
+        'post_status' => $saved_post->post_status,
+        'post_date' => $saved_post->post_date,
+        'post_date_gmt' => $saved_post->post_date_gmt,
         'term' => $term_assignment,
         'edit_url' => admin_url('post.php?post=' . $post_id . '&action=edit'),
         'featured_media_id' => $attachment_id,
@@ -600,7 +626,7 @@ function upsonic_bridge_catalog_item($type, $slug, $label, $source) {
         'post_type' => $type, 'post_type_label' => $obj ? $obj->labels->name : $type,
         'feed_slug' => $slug, 'feed_url' => $feed_url ?: '',
         'taxonomies' => $taxonomies, 'terms' => $terms, 'category_match' => $match, 'source' => $source,
-        'can_create' => true, 'can_update' => true, 'can_trash' => true, 'can_restore' => true);
+        'can_create' => true, 'can_update' => true, 'can_trash' => true, 'can_restore' => true, 'can_schedule' => true);
 }
 
 function upsonic_bridge_target($type, $feed) {
@@ -614,7 +640,7 @@ function upsonic_bridge_target($type, $feed) {
 
 function upsonic_bridge_podcasts() {
     if (!upsonic_bridge_powerpress_active()) return new WP_Error('upsonic_no_powerpress', 'PowerPress no está activo.', array('status' => 409));
-    return rest_ensure_response(array('ok' => true, 'version' => BOOSTSN_BRIDGE_VERSION, 'podcasts' => upsonic_bridge_catalog()));
+    return rest_ensure_response(array('ok' => true, 'version' => BOOSTSN_BRIDGE_VERSION, 'timezone' => wp_timezone_string(), 'podcasts' => upsonic_bridge_catalog()));
 }
 
 /** Todos los estados gestionables. "trash" significa papelera recuperable, no borrado físico. */
@@ -651,7 +677,7 @@ function upsonic_bridge_episodes(WP_REST_Request $request) {
     $statuses = ($status === '' || $status === 'all') ? upsonic_bridge_statuses() : array($status);
     $key = $target['feed_slug'] === 'podcast' ? 'enclosure' : '_' . $target['feed_slug'] . ':enclosure';
     $query_args = array('post_type' => $target['post_type'], 'post_status' => $statuses,
-        'posts_per_page' => $limit, 'paged' => $page, 'orderby' => 'date', 'order' => 'DESC',
+        'posts_per_page' => $limit, 'paged' => $page, 'orderby' => array('date' => 'DESC', 'ID' => 'DESC'),
         'meta_query' => array(array('key' => $key, 'compare' => 'EXISTS')));
     $search = sanitize_text_field((string) $request->get_param('search'));
     if ($search !== '') $query_args['s'] = $search;
@@ -660,6 +686,7 @@ function upsonic_bridge_episodes(WP_REST_Request $request) {
     foreach ($query->posts as $post) $episodes[] = upsonic_bridge_episode_data($post, $target['feed_slug']);
     return rest_ensure_response(array('ok' => true, 'episodes' => $episodes,
         'total' => intval($query->found_posts), 'pages' => intval($query->max_num_pages),
+        'page' => $page, 'per_page' => $limit, 'has_more' => $page < $query->max_num_pages, 'timezone' => wp_timezone_string(),
         'status' => $status === '' ? 'all' : $status,
         'statuses' => upsonic_bridge_statuses()));
 }
@@ -697,6 +724,7 @@ function upsonic_bridge_episode_data($post, $feed) {
     return array('post_id' => intval($post->ID), 'post_type' => $post->post_type, 'feed_slug' => $feed,
         'post_title' => get_the_title($post), 'content' => $post->post_content,
         'excerpt' => $post->post_excerpt, 'post_status' => $post->post_status,
+        'post_date' => $post->post_date, 'post_date_gmt' => $post->post_date_gmt,
         'media_url' => isset($parts[0]) ? $parts[0] : '',
         'episode_title' => isset($extra['feed_title']) ? $extra['feed_title'] : '',
         'episode_number' => isset($extra['episode']) ? $extra['episode'] : '',
@@ -756,9 +784,6 @@ function upsonic_bridge_restore_episode(WP_REST_Request $request) {
 }
 
 function upsonic_bridge_update_episode(WP_REST_Request $request) {
-    $validation = upsonic_bridge_check_payload($request, absint($request['post_id']));
-    if (is_wp_error($validation)) return $validation;
-    $post = get_post(absint($request['post_id']));
     $feed = sanitize_key((string) $request->get_param('feed_slug'));
     $post = upsonic_bridge_validate_episode($request['post_id'], $feed);
     if (is_wp_error($post)) return $post;
@@ -775,12 +800,22 @@ function upsonic_bridge_update_episode(WP_REST_Request $request) {
         if (!array_key_exists($field, $data)) continue;
         $value = (string) $data[$field];
         if ($field === 'post_status') {
-            if (!in_array($value, array('draft', 'publish', 'private', 'pending'), true)) return new WP_Error('upsonic_bad_status', 'Estado no permitido.', array('status' => 400));
+            if (!in_array($value, array('draft', 'publish', 'private', 'pending', 'future'), true)) return new WP_Error('upsonic_bad_status', 'Estado no permitido.', array('status' => 400));
         } elseif ($field === 'post_title') $value = sanitize_text_field($value);
         else $value = wp_kses_post($value);
         $patch[$field] = $value;
     }
-    if (count($patch) > 1) {
+    $desired = $patch['post_status'] ?? $post->post_status;
+    $schedule = upsonic_bridge_prepare_dates($data, $desired, $post);
+    if (is_wp_error($schedule)) return $schedule;
+    $patch = array_merge($patch, $schedule['fields']);
+    if (isset($patch['post_status']) || $schedule['status'] !== $post->post_status) $patch['post_status'] = $schedule['status'];
+    $defer_schedule = $schedule['status'] === 'future';
+    // Validate a requested publication/schedule and any implicit scheduling caused by dates.
+    $validation_status = $defer_schedule ? 'future' : ($patch['post_status'] ?? '');
+    $validation = upsonic_bridge_check_payload($request, $post->ID, $validation_status);
+    if (is_wp_error($validation)) return $validation;
+    if (!$defer_schedule && count($patch) > 1) {
         $saved = wp_update_post(wp_slash($patch), true);
         if (is_wp_error($saved)) return $saved;
     }
@@ -813,7 +848,7 @@ function upsonic_bridge_update_episode(WP_REST_Request $request) {
         if (!is_array($old_extra)) $old_extra = array();
         $media_url = isset($data['media_url']) ? esc_url_raw((string) $data['media_url']) : $previous['media_url'];
         if (!$media_url || !wp_http_validate_url($media_url)) return new WP_Error('upsonic_bad_media', 'La URL MP3 no es válida.', array('status' => 400));
-        $title = isset($data['episode_title']) ? sanitize_text_field($data['episode_title']) : ($previous['episode_title'] ?: get_the_title($post->ID));
+        $title = isset($data['episode_title']) ? sanitize_text_field($data['episode_title']) : ($previous['episode_title'] ?: ($patch['post_title'] ?? get_the_title($post->ID)));
         $notes = isset($data['show_notes']) ? wp_kses_post($data['show_notes']) : (isset($data['post_excerpt']) ? wp_kses_post($data['post_excerpt']) : (isset($old_extra['summary']) ? $old_extra['summary'] : ''));
         $number = isset($data['episode_number']) ? sanitize_text_field($data['episode_number']) : $previous['episode_number'];
         if (isset($data['episode_image'])) $image_url = esc_url_raw($data['episode_image']);
@@ -828,6 +863,12 @@ function upsonic_bridge_update_episode(WP_REST_Request $request) {
             $merged = array_merge($old_extra, $new_extra);
             update_post_meta($post->ID, $key, $new_chunks[0] . "\n" . $new_chunks[1] . "\n" . $new_chunks[2] . "\n" . serialize($merged));
         }
+    }
+    if ($defer_schedule) {
+        $valid = upsonic_bridge_assert_future($schedule['fields']['post_date_gmt']);
+        if (is_wp_error($valid)) return $valid;
+        $saved = wp_update_post(wp_slash($patch), true);
+        if (is_wp_error($saved)) return $saved;
     }
     return rest_ensure_response(array('ok' => true, 'version' => BOOSTSN_BRIDGE_VERSION, 'episode' => upsonic_bridge_episode_data(get_post($post->ID), $feed ?: 'podcast')));
 }

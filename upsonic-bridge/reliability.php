@@ -2,26 +2,27 @@
 /** Upsonic Bridge 0.8.0: diagnostics, validation, duplicate prevention, audit. */
 if (!defined('ABSPATH')) exit;
 
-function upsonic_bridge_check_payload($request, $existing_id = 0) {
-    $status = sanitize_key((string) $request->get_param('post_status'));
-    $title = trim((string) $request->get_param('post_title'));
-    $media = trim((string) $request->get_param('media_url'));
+function upsonic_bridge_check_payload($request, $existing_id = 0, $effective_status = null) {
+    $status = $effective_status !== null ? $effective_status : sanitize_key((string) $request->get_param('post_status'));
+    if (!in_array($status, array('publish', 'future'), true)) return true;
+    $title_param = $request->get_param('post_title');
+    $media_param = $request->get_param('media_url');
+    $title = trim(sanitize_text_field((string) $title_param));
+    $media = trim((string) $media_param);
     $feed = sanitize_key((string) $request->get_param('feed_slug'));
     if ($existing_id) {
         $post = get_post($existing_id);
         if (!$post) return new WP_Error('upsonic_missing_post', 'Episodio no encontrado.', array('status'=>404));
-        if (!$title) $title = $post->post_title;
-        if (!$media) {
+        if ($title_param === null) $title = trim($post->post_title);
+        if ($media_param === null) {
             $key = (!$feed || $feed === 'podcast') ? 'enclosure' : '_' . $feed . ':enclosure';
             $parts = explode("\n", (string) get_post_meta($existing_id, $key, true));
             $media = $parts[0] ?? '';
         }
-        if (!$status) return true; // Validate only an explicit transition to publish.
     }
-    if ($status !== 'publish') return true;
-    if (!$title) return new WP_Error('upsonic_publish_title_required', 'Para publicar es obligatorio el título.', array('status'=>422));
+    if (!$title) return new WP_Error('upsonic_publish_title_required', 'Para publicar o programar es obligatorio el título.', array('status'=>422));
     if (!$media || !wp_http_validate_url($media) || !in_array(strtolower((string)parse_url($media, PHP_URL_SCHEME)), array('http','https'), true))
-        return new WP_Error('upsonic_publish_audio_required', 'Para publicar se requiere una URL de audio HTTP(S) válida.', array('status'=>422));
+        return new WP_Error('upsonic_publish_audio_required', 'Para publicar o programar se requiere una URL de audio HTTP(S) válida.', array('status'=>422));
     return true;
 }
 
